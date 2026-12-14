@@ -1,0 +1,85 @@
+name: Build MITO T10 kernel 3.10.108
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kernel-3.10.108/**'
+      - '.github/workflows/build-kernel-310108.yml'
+  pull_request:
+    paths:
+      - 'kernel-3.10.108/**'
+      - '.github/workflows/build-kernel-310108.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc
+
+      - name: Verify toolchain
+        run: arm-linux-gnueabi-gcc --version | head -1
+
+      - name: Clone 3.10.108 MT6582 base tree
+        run: |
+          git clone --depth 1 -b lineage-14.1 \
+            https://github.com/DeVviL/android_kernel_mediatek_giraffe.git \
+            "$RUNNER_TEMP/mt6582-3.10"
+
+      - name: Install MITO T10 port
+        run: |
+          sh "$GITHUB_WORKSPACE/kernel-3.10.108/setup-port.sh" "$RUNNER_TEMP/mt6582-3.10"
+
+      - name: Configure
+        working-directory: ${{ runner.temp }}/mt6582-3.10
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- mito_t10_defconfig
+
+      - name: Build zImage
+        working-directory: ${{ runner.temp }}/mt6582-3.10
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- -j"$(nproc)" zImage
+
+      - name: Repack stock boot.img with new kernel
+        run: |
+          python3 kernel-3.10.108/mk_bootimg.py \
+            kernel-3.10.108/prebuilt/stock-boot.img \
+            "$RUNNER_TEMP/mt6582-3.10/arch/arm/boot/zImage" \
+            boot-mito-3.10.108.img
+          cp "$RUNNER_TEMP/mt6582-3.10/arch/arm/boot/zImage" zImage-3.10.108
+
+      - name: Sanity checks
+        working-directory: ${{ runner.temp }}/mt6582-3.10
+        run: |
+          # The version banner is inside the compressed payload, so grep the
+          # uncompressed ELF instead of `strings` on zImage/boot.img.
+          grep -a -q 'Linux version 3.10.108' vmlinux || {
+            echo "missing 3.10.108 banner in vmlinux" >&2; exit 1; }
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import struct
+          img = open('boot-mito-3.10.108.img', 'rb').read()
+          (k, _, _, _, _, _, _, page) = struct.unpack_from('<8I', img, 8)
+          z = open('zImage-3.10.108', 'rb').read()
+          off = page + 512
+          assert img[off:off + len(z)] == z, "boot.img kernel does not match built zImage"
+          print("boot.img kernel matches built zImage (%d bytes)" % len(z))
+          PY
+          sha256sum boot-mito-3.10.108.img
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mito-t10-3.10.108
+          path: |
+            boot-mito-3.10.108.img
+            zImage-3.10.108
+          if-no-files-found: error
+          retention-days: 90
