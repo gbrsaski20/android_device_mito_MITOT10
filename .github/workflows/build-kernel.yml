@@ -1,0 +1,73 @@
+name: Build MITO T10 kernel 3.10.57
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kernel-3.10/**'
+      - '.github/workflows/build-kernel.yml'
+  pull_request:
+    paths:
+      - 'kernel-3.10/**'
+      - '.github/workflows/build-kernel.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc
+
+      - name: Verify toolchain
+        run: arm-linux-gnueabi-gcc --version | head -1
+
+      - name: Clone 3.10.57 MT6582 base tree
+        run: |
+          git clone --depth 1 -b sprout/lp5.1 \
+            https://github.com/ferhung/kernel_mtk.git "$RUNNER_TEMP/mt6582-3.10"
+
+      - name: Install MITO T10 port and toolchain fixes
+        run: |
+          sh "$GITHUB_WORKSPACE/kernel-3.10/setup-port.sh" "$RUNNER_TEMP/mt6582-3.10"
+
+      - name: Configure
+        working-directory: ${{ runner.temp }}/mt6582-3.10
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- mito_t10_defconfig
+
+      - name: Build zImage
+        working-directory: ${{ runner.temp }}/mt6582-3.10
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- -j"$(nproc)" zImage
+
+      - name: Repack stock boot.img with new kernel
+        run: |
+          python3 kernel-3.10/mk_bootimg.py \
+            kernel-3.10/prebuilt/stock-boot.img \
+            "$RUNNER_TEMP/mt6582-3.10/arch/arm/boot/zImage" \
+            boot-mito-3.10.57.img
+          cp "$RUNNER_TEMP/mt6582-3.10/arch/arm/boot/zImage" zImage-3.10.57
+
+      - name: Sanity checks
+        run: |
+          strings boot-mito-3.10.57.img | grep -q 'Linux version 3.10.57' || {
+            echo "missing 3.10.57 banner in boot image" >&2; exit 1; }
+          strings zImage-3.10.57 | grep -q '3.10.57' || {
+            echo "missing 3.10.57 banner in zImage" >&2; exit 1; }
+          sha256sum boot-mito-3.10.57.img
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mito-t10-3.10.57
+          path: |
+            boot-mito-3.10.57.img
+            zImage-3.10.57
+          if-no-files-found: error
+          retention-days: 90

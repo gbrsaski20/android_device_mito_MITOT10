@@ -1,5 +1,10 @@
 # TWRP 3.1.1 — MITO T10 (MT6582) — WORKING
 
+> **Kernel source port:** [`kernel-3.10/`](kernel-3.10/) contains a buildable
+> Linux 3.10.57 port (CI workflow included), plus studied notes from two XDA
+> MT6582 porting guides. The stock 3.4.67 prebuilt kernel described below is
+> still the one used by the working TWRP/recovery images.
+
 Flashable image: `prebuilt/twrp_MITO_T10.img`
 MD5: `ab49b8ea1b68410f71e460d566e97575`
 Size: `6,137,856` bytes (fits the `0x600000` RECOVERY partition)

@@ -1,0 +1,7 @@
+config MTK_MULTIBRIDGE_SUPPORT
+	bool "MT8193 multi-bridge (LVDS) support"
+	depends on ARCH_MT6582
+	default n
+	help
+	  Support for the MediaTek MT8193 display bridge, which converts
+	  the SoC RGB/DPI output to LVDS. Required for MITO T10 panels.
