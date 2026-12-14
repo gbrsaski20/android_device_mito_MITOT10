@@ -3,6 +3,7 @@
  *
  * The device-side tool deliberately contains NO repartition "logic". It only:
  *   dump    <dir>            copy live MBR/EBR sectors + dumchar_info (READ ONLY)
+ *   scan                     list valid 55AA BR sectors and their offsets (READ ONLY)
  *   verify  <dir>            confirm live sectors still equal the dumped baseline
  *   check   <patchfile>      validate every patch against live bytes (NO WRITES)
  *   apply   <dir> <patchfile> backup, re-validate, write patches, verify readback
@@ -81,6 +82,43 @@ static void print_br(const char *label,const br_t *br){
                e->lba,e->sec,e->sec/2048.0,e->lba/2048.0);
     }
 }
+/* A real MTK MBR/EBR ends with 55 AA and has at least one nonempty entry.
+ * An all-zero sector is NOT a partition table - refuse to call it a dump. */
+static int is_valid_br(const uint8_t *b){
+    if(b[510]!=0x55 || b[511]!=0xaa) return 0;
+    const uint8_t *p=b+PT_OFF; int n=0;
+    for(int i=0;i<NENT;i++){
+        const uint8_t *e=p+i*16;
+        uint32_t lba=rd32(e+8), sec=rd32(e+12);
+        if(e[4]!=0 && sec!=0 && lba!=0) n++;
+    }
+    return n>0;
+}
+/* Scan a sector range once (single open) for valid BR sectors. */
+static int scan_brs(off64_t start,off64_t end,off64_t *found,int max,uint8_t *store){
+    int fd=open(DEV,O_RDONLY);
+    if(fd<0){ fprintf(stderr,"open %s: %s\n",DEV,strerror(errno)); return -1; }
+    int n=0;
+    for(off64_t l=start;l<=end && n<max;l++){
+        if(lseek64(fd,l*SECTOR,SEEK_SET)<0) break;
+        uint8_t *s=store+(size_t)n*SECTOR;
+        if(read(fd,s,SECTOR)!=SECTOR) break;
+        if(is_valid_br(s)) found[n++]=l;
+    }
+    close(fd); return n;
+}
+/* Read actual sector locations recorded by dump, so verify/apply stay consistent. */
+static void report_lbas(const char *dir,off64_t *m,off64_t *e){
+    char p[1024]; mkpath(p,sizeof p,dir,"dump_report.txt");
+    FILE *f=fopen(p,"r"); if(!f) return;
+    char line[256];
+    while(fgets(line,sizeof line,f)){
+        off64_t v;
+        if(sscanf(line,"mbr_lba=%" SCNd64,&v)==1) *m=v;
+        else if(sscanf(line,"ebr1_lba=%" SCNd64,&v)==1) *e=v;
+    }
+    fclose(f);
+}
 static void save_file(const char *dir,const char *name,const uint8_t *buf,int len){
     char p[1024]; mkpath(p,sizeof p,dir,name); FILE *f=fopen(p,"wb");
     if(f){ fwrite(buf,1,len,f); fclose(f); }
@@ -125,13 +163,62 @@ int main(int argc,char **argv){
     if(!strcmp(mode,"dump")){
         if(argc<3){ fprintf(stderr,"dump <out-dir>\n"); return 2; }
         mkdir_p(argv[2]);
-        if(read_sector(MBR_LBA,tmp)) return 1; memcpy(mbr.buf,tmp,SECTOR); parse_br(&mbr);
-        if(read_sector(EBR1_LBA,tmp)) return 1; memcpy(ebr1.buf,tmp,SECTOR); parse_br(&ebr1);
+        off64_t mbr_lba=MBR_LBA, ebr1_lba=EBR1_LBA;
+        static uint8_t scanbuf[64*SECTOR]; off64_t found[64];
+
+        /* MBR: prefer the MT6582 standard LBA, but accept a discovered one. */
+        int mbr_ok = (read_sector(MBR_LBA,tmp)==0 && is_valid_br(tmp));
+        if(!mbr_ok){
+            fprintf(stderr,"No valid MBR at LBA %" PRIu64 " - scanning 0..131072 ...\n",MBR_LBA);
+            int n=scan_brs(0,131072,found,64,scanbuf);
+            if(n<1){ fprintf(stderr,"ABORT: no sector with 55 AA signature + partition entries found.\n"); return 4; }
+            mbr_lba=found[0]; memcpy(tmp,scanbuf,SECTOR);
+            fprintf(stderr,"Using MBR candidate at LBA %" PRIu64 "\n",mbr_lba);
+        }
+        memcpy(mbr.buf,tmp,SECTOR); parse_br(&mbr);
+
+        /* EBR1: normally MBR+1024 sectors; otherwise next valid BR after MBR. */
+        int ebr_ok = (read_sector(mbr_lba+1024,tmp)==0 && is_valid_br(tmp));
+        if(ebr_ok) ebr1_lba=mbr_lba+1024;
+        else {
+            fprintf(stderr,"No valid EBR1 at LBA %" PRIu64 " - scanning nearby ...\n",mbr_lba+1024);
+            int n=scan_brs(mbr_lba+1,mbr_lba+8192,found,64,scanbuf);
+            int pick=-1; for(int i=0;i<n;i++) if(found[i]!=mbr_lba){ pick=i; break; }
+            if(pick<0){ fprintf(stderr,"WARNING: no EBR1 found; EBR1.bin will mirror MBR.\n"); }
+            else { ebr1_lba=found[pick]; memcpy(tmp,scanbuf+(size_t)pick*SECTOR,SECTOR); }
+        }
+        memcpy(ebr1.buf,tmp,SECTOR); parse_br(&ebr1);
+
         save_file(argv[2],"MBR.bin",mbr.buf,SECTOR);
         save_file(argv[2],"EBR1.bin",ebr1.buf,SECTOR);
         { char cmd[1024]; snprintf(cmd,sizeof cmd,"cp /proc/dumchar_info %s/dumchar_info.txt 2>/dev/null",argv[2]); system(cmd); }
         { char cmd[1024]; snprintf(cmd,sizeof cmd,"cp /proc/partitions %s/proc_partitions.txt 2>/dev/null",argv[2]); system(cmd); }
-        printf("Baseline dumped to %s\n",argv[2]); print_br("MBR",&mbr); print_br("EBR1",&ebr1);
+        char rp[1024]; mkpath(rp,sizeof rp,argv[2],"dump_report.txt");
+        FILE *rep=fopen(rp,"w");
+        if(rep){
+            fprintf(rep,"mbr_lba=%" PRIu64 "\n",mbr_lba);
+            fprintf(rep,"ebr1_lba=%" PRIu64 "\n",ebr1_lba);
+            fprintf(rep,"mbr_sig=%02x%02x\n",mbr.buf[510],mbr.buf[511]);
+            fprintf(rep,"ebr1_sig=%02x%02x\n",ebr1.buf[510],ebr1.buf[511]);
+            fclose(rep);
+        }
+        printf("Baseline dumped to %s\n",argv[2]);
+        printf("MBR LBA=%" PRIu64 "\n",mbr_lba); print_br("MBR",&mbr);
+        printf("EBR1 LBA=%" PRIu64 "\n",ebr1_lba); print_br("EBR1",&ebr1);
+        return 0;
+    }
+
+    if(!strcmp(mode,"scan")){
+        static uint8_t sb[64*SECTOR]; off64_t found[64];
+        int n=scan_brs(0,131072,found,64,sb);
+        if(n<0) return 1;
+        printf("Found %d valid BR sector(s):\n",n);
+        for(int i=0;i<n;i++){
+            br_t b; memcpy(b.buf,sb+(size_t)i*SECTOR,SECTOR); parse_br(&b);
+            printf("--- LBA %" PRIu64 " (sig %02x%02x) ---\n",found[i],b.buf[510],b.buf[511]);
+            print_br("BR",&b);
+        }
+        if(n==0) fprintf(stderr,"None found: sector 0..131072 has no 55 AA + entries.\n");
         return 0;
     }
 
@@ -139,8 +226,9 @@ int main(int argc,char **argv){
         if(argc<3){ fprintf(stderr,"verify <dump-dir>\n"); return 2; }
         uint8_t a[SECTOR],b[SECTOR];
         if(load_file(argv[2],"MBR.bin",a,SECTOR)||load_file(argv[2],"EBR1.bin",b,SECTOR)) return 1;
-        if(read_sector(MBR_LBA,tmp)||memcmp(tmp,a,SECTOR)){ fprintf(stderr,"MBR MISMATCH\n"); return 3; }
-        if(read_sector(EBR1_LBA,tmp)||memcmp(tmp,b,SECTOR)){ fprintf(stderr,"EBR1 MISMATCH\n"); return 3; }
+        off64_t ml=MBR_LBA,el=EBR1_LBA; report_lbas(argv[2],&ml,&el);
+        if(read_sector(ml,tmp)||memcmp(tmp,a,SECTOR)){ fprintf(stderr,"MBR MISMATCH at LBA %" PRIu64 "\n",ml); return 3; }
+        if(read_sector(el,tmp)||memcmp(tmp,b,SECTOR)){ fprintf(stderr,"EBR1 MISMATCH at LBA %" PRIu64 "\n",el); return 3; }
         printf("Live partition table matches baseline.\n"); return 0;
     }
 
@@ -195,7 +283,8 @@ int main(int argc,char **argv){
             if(memcmp(s+ps[i].off,ps[i].nw,ps[i].len)){ fprintf(stderr,"VERIFY FAILED patch %d\n",i+1); return 7; }
         }
         printf("APPLIED and verified (%d patches).\n",n);
-        if(read_sector(MBR_LBA,tmp)==0){ parse_br((br_t*)tmp); print_br("MBR (now)",(br_t*)tmp); }
+        off64_t ml=MBR_LBA,el=EBR1_LBA; report_lbas("/sdcard/mito-repart/dump",&ml,&el);
+        if(read_sector(ml,tmp)==0){ br_t now; memcpy(now.buf,tmp,SECTOR); parse_br(&now); print_br("MBR (now)",&now); }
         return 0;
     }
 

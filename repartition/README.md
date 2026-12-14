@@ -9,9 +9,9 @@ Toolkit untuk memperbesar partisi **system (`ANDROID`)** dari ~700 MB menjadi
   partisi di sektor MBR/EBR (bukan partisi GPT seperti HP modern).
 - Tool ini **tidak menebak**. Ia hanya menulis byte yang sudah diverifikasi
   terhadap **dump dari device Anda sendiri**, dengan backup + verifikasi tulis.
-- **`01-repartition-2gb.zip` sengaja tidak disertakan di repo ini.** File itu
-  harus dibuat dari dump partisi device Anda sendiri (langkah 2–3 di bawah).
-  Versi dengan `patches.txt` sintetis berisiko hard brick dan tidak dibagikan.
+- **`patches.txt` di `01-repartition-2gb.zip` saat ini adalah CONTOH dari dump
+  sintetis. JANGAN di-flash apa adanya.** Wajib ganti dengan patch hasil dump
+  device Anda (langkah 2–3 di bawah).
 - Operasi ini **menghapus `/data` dan internal storage**. Back up dulu.
 
 ## Mengapa tidak bisa langsung bikin zip statis
@@ -31,7 +31,7 @@ Karena itu zip ini harus dibuat dari dump asli — bukan dari angka tebakan.
 
 | File | Fungsi |
 |---|---|
-| `00-dump-partitions.zip` | **Read-only.** Salin MBR/EBR + `/proc/dumchar_info` ke `/sdcard/mito-repart/dump/`. Aman. |
+| `00-dump-partitions-v2.zip` | **Read-only.** Salin MBR/EBR + `/proc/dumchar_info` ke `/sdcard/mito-repart/dump/`. **Versi v2 menolak sektor nol** dan menulis `dump_report.txt` berisi LBA asli. Gunakan ini, bukan v1. |
 | `01-repartition-2gb.zip` | Terapkan patch terverifikasi (4 gate + backup + auto-restore). |
 | `02-restore-partitions.zip` | Kembalikan MBR/EBR dari backup kalau ada masalah. |
 | `src/mtkrepart.c` | Helper ARM statis: `dump`, `verify`, `check`, `apply`, `restore`. |
@@ -47,8 +47,13 @@ Karena itu zip ini harus dibuat dari dump asli — bukan dari angka tebakan.
    `adb pull /sdcard/mito-repart/dump ./dump`).
 4. Kirim folder `dump/` itu ke saya.
 
-Isi dump yang diharapkan: `MBR.bin`, `EBR1.bin`, `dumchar_info.txt`,
-`proc_partitions.txt`.
+Isi dump yang diharapkan: `MBR.bin`, `EBR1.bin`, `dump_report.txt`,
+`dumchar_info.txt`, `proc_partitions.txt`.
+
+**Cek cepat sebelum mengirim:** `MBR.bin` harus 512 byte dan 2 byte terakhirnya
+`55 aa`, bukan `00 00`. Kalau `dump_report.txt` tidak ada atau berisi
+`mbr_sig=0000`, dump itu gagal — jangan dikirim. v2 otomatis menolak kasus ini
+dan akan mencari sektor tabel partisi yang valid (mode `scan`).
 
 ### Sesi 2 — saya buatkan patch
 Saya jalankan:
