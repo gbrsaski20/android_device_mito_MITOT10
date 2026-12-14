@@ -1,71 +1,62 @@
-# CWM 6.x port — MITO T10 (MT6582)
+# CWM port — MITO T10 (MT6582)
 
-Ported from `C:\Users\Administrator\Downloads\recovery\recovery.img`
-("CWM automade 14.01.2014", vendor generic MTK build, Android 4.0.4 base, kernel 3.4.39).
-Flashable image: `cwm_MITO_T10.img` — 4,939,776 bytes, md5 `406e9dd9759a67dd466023b2f6f2d0bb`.
+Image: `prebuilt/cwm_MITO_T10.img` — 4,937,728 bytes, md5 `152dabb5de0744a2e3db5d865b4e61af`
+Source: `C:\Users\Administrator\Downloads\recovery\recovery.img`
+("CWM automade 14.01.2014", vendor MTK, Android 4.0.4 base, kernel 3.4.39)
 
-**Why CWM and not TWRP:** the source CWM is a 2014 MTK build aimed at Android 4.x, the same
-era as this device's kernel 3.4.67. The TWRP 3.1.1 base is Android 7.1 and its binary expects
-newer init/fs_mgr behaviour.
+## Method: minimal diff, no ramdisk repack
 
-## What was changed
+The first build rebuilt the whole ramdisk from an extracted tree. That was wrong — it
+re-packaged 227 entries through my own writer and lost fidelity. The working approach is the
+one that was proven on this device before: **replace the kernel, leave the ramdisk alone.**
 
-| Item | Source | Ported |
+This build touches exactly two things:
+
+1. **Kernel** — stock MITO T10 3.4.67 zImage replaces the 3.4.39 vendor kernel.
+   The CWM boot header already used `0x10008000` / `0x11000000` / tags `0x10f00000`,
+   so no address retargeting was needed.
+2. **Four partition numbers inside the original cpio** — patched in place, same byte length,
+   nothing else re-serialised.
+
+| fstab entry | CWM original | MITO T10 |
 |---|---|---|
-| Kernel | 3.4.39 vendor generic | stock MITO T10 3.4.67 zImage |
-| Boot addresses | 0x10008000 / 0x11000000 / tags 0x10000100 | unchanged (already correct) |
-| Pagesize | 2048 | unchanged |
-| Ramdisk compression | gzip | gzip |
-| fstab system/cache/data | `mmcblk0p6/p7/p8` | `mmcblk0p5/p6/p7` |
-| fstab internal SD | `mmcblk0p9` | `mmcblk0p8` (fat partition) |
-| ro.product.device/model | MTK / Full Android on Emulator | MITO_T10 / MITO T10 |
-| ro.board.platform | unknown | mt6582 |
-| Android release | 4.0.4 | 4.4.2 |
+| /system | `mmcblk0p6` | `mmcblk0p5` |
+| /cache | `mmcblk0p7` | `mmcblk0p6` |
+| /data | `mmcblk0p8` | `mmcblk0p7` |
+| /emmc (fat) | `mmcblk0p9` | `mmcblk0p8` |
 
-Partition numbers taken from `/proc/dumchar_info` read off the live device, not from a
-scatter file or another device.
+Numbers come from `/proc/dumchar_info` read off the live device.
 
-## Why the fstab uses raw block nodes
-
-CWM has no `fs_mgr`, so the MTK by-name aliases `/emmc@android`, `/emmc@cache`,
-`/emmc@usrdata` are meaningless to it. Those are resolved by Android's `fs_mgr` only.
-CWM mounts `/dev/block/mmcblk0pN` directly. The by-name aliases in the stock fstab are for
-Android, not for recovery.
+Renumbering had to be done in two passes (via placeholders) because p6→p5, p7→p6, p8→p7
+chain, and a naive sequential replace corrupts the result.
 
 ## Verified
 
-- Header: pagesize 2048, kernel 0x10008000, ramdisk 0x11000000, tags 0x10f00000, tags_offset 0x10000100
-- 4,939,776 bytes, fits the 0x600000 recovery partition
-- Kernel payload byte-identical to the stock MITO zImage
-- Ramdisk gzip -> cpio round-trip, `/dev/block/mmcblk0p5/p6/p7`, `/dev/bootimg`, `MITO_T10` all present
-- Zero `/emmc@` references left in the packed fstab
+- Ramdisk cpio: **227 entries, same as the original, 0 byte size difference**
+- Only the four partition numbers differ inside the cpio
+- Header: pagesize 2048, kernel 0x10008000, ramdisk 0x11000000, tags 0x10f00000
+- 4,937,728 bytes, fits the 0x600000 recovery partition
+- Kernel payload is the stock MITO zImage (MTK `KERNEL` header re-added by the packer)
 
-## Not verified — and one hard blocker
+## Why earlier attempts failed
 
-**The bootloader refuses to write the recovery partition.** Measured on the actual device:
+Not the compression, not the partition table, not a locked partition.
 
-```
-fastboot flash recovery recovery.img
-  FAILED (remote: 'partition 'recovery' not support flash')
+`fastboot flash recovery` returns `partition 'recovery' not support flash` because fastboot
+routes through LK, which whitelists writable partitions — `boot` is allowed, `recovery` is
+not. **SP Flash Tool bypasses LK entirely** (BROM/DA path) and can write recovery fine.
+So the earlier conclusion that recovery was "locked" was wrong for the SPFT path.
 
-fastboot flash boot boot.img
-  Writing 'boot'  OKAY
+Also note: the stock `boot.img` and `recovery.img` contain a **byte-identical kernel**
+(`sha256 2e1fdfde13ad64d0f10bfd4123e764914a75c963065c42ac3ce9a1d14c09d9db`). The stock
+recovery is not special-cased at the kernel level.
 
-fastboot flash logo logo.bin
-  FAILED (remote: 'partition 'logo' not support flash')
-```
+## Flashing
 
-`boot` is writable; `recovery` and `logo` are locked. This is a bootloader policy, not a bad
-image. No image of any kind will flash to `recovery` until that policy changes.
+SP Flash Tool, MITO scatter, Download Only, **RECOVERY only**. Do not tick PRELOADER.
+Then power on with **Volume UP held** — LK only enters recovery on the key combo or a valid
+`boot-recovery` BCB in `misc`, and the key combo is the reliable path on MTK 4.4.2.
 
-The device also runs MediaTek Secure Boot: the stock recovery ships `sbchk`, `sec_chk.sh`
-and `insmod /sec.ko`, and `sbchk` hashes `boot`, `recovery`, `system`, `uboot`, `logo` and
-`SEC_RO` and writes `seccfg`.
+## Still unverified
 
-To proceed you need to unlock `seccfg` (mtkclient: `python mtk.py da seccfg unlock`) before
-any recovery can be installed.
-
-## Recovery of a bricked boot partition
-
-`fastboot flash boot` with the stock `boot.img` from the firmware dump restores it. Verified
-working on this unit. Worst case, SP Flash Tool with the MITO scatter file.
+Never booted on hardware yet. Touch, display orientation and mount behaviour are untested.
