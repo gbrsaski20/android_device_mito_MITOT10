@@ -55,11 +55,23 @@ jobs:
           cp "$RUNNER_TEMP/mt6582-3.10/arch/arm/boot/zImage" zImage-3.10.57
 
       - name: Sanity checks
+        working-directory: ${{ runner.temp }}/mt6582-3.10
         run: |
-          strings boot-mito-3.10.57.img | grep -q 'Linux version 3.10.57' || {
-            echo "missing 3.10.57 banner in boot image" >&2; exit 1; }
-          strings zImage-3.10.57 | grep -q '3.10.57' || {
-            echo "missing 3.10.57 banner in zImage" >&2; exit 1; }
+          # zImage / boot.img carry a compressed kernel payload, so the version
+          # banner is not visible to `strings`. Check the uncompressed ELF, then
+          # verify the repacked boot image carries that exact zImage byte-for-byte.
+          grep -a -q 'Linux version 3.10.57' vmlinux || {
+            echo "missing 3.10.57 banner in vmlinux" >&2; exit 1; }
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import struct
+          img = open('boot-mito-3.10.57.img', 'rb').read()
+          (k, _, _, _, _, _, _, page) = struct.unpack_from('<8I', img, 8)
+          z = open('zImage-3.10.57', 'rb').read()
+          off = page + 512                      # MTK KERNEL sub-header
+          assert img[off:off + len(z)] == z, "boot.img kernel does not match built zImage"
+          print("boot.img kernel matches built zImage (%d bytes)" % len(z))
+          PY
           sha256sum boot-mito-3.10.57.img
 
       - name: Upload artifacts
