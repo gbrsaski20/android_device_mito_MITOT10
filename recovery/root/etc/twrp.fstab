@@ -5,6 +5,7 @@
 /cache            ext4       /emmc@cache
 /system           ext4       /emmc@android
 /data             ext4       /emmc@usrdata   length=-16384
+/internal_sd      vfat       /data/media     flags=display="Internal Storage";settingsstorage;wipeingui
 /boot             emmc       /dev/bootimg
 /recovery         emmc       /dev/recovery                            flags=display="Recovery";backup=1
 /logo             emmc       /dev/logo                                flags=display="Logo";backup=1
